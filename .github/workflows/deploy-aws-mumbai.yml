@@ -1,0 +1,61 @@
+# Deploys this commit to the Asva server in AWS Mumbai (account 713621183138).
+#
+# No AWS keys are stored in GitHub. The job signs in to AWS as the role
+# asva-github-deploy, which is allowed to do exactly three things: upload this
+# repository's source archive, start the fixed deploy command on the server,
+# and read the result the server writes back. The server builds the site and
+# publishes the files. If the build fails, the version already being served stays
+# in place. The server side of this is deploy/aws/deploy.sh in
+# viren040/asvaai-aeo-backend-prod.
+name: Deploy to AWS (Mumbai)
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: deploy-aws-mumbai
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    env:
+      SERVICE: asva-2024-website-site
+      BUCKET: asva-deploy-713621183138-aps1
+      INSTANCE: i-0e7a1fd696f1feeef
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::713621183138:role/asva-github-deploy
+          aws-region: ap-south-1
+      - name: Upload source and deploy
+        run: |
+          set -euo pipefail
+          TAG=${GITHUB_SHA::12}
+          RUN="${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          # The role may only write under this repository's own folder.
+          FOLDER="repo:${GITHUB_REPOSITORY}:ref:${GITHUB_REF}"
+          git archive --format=zip -o "$RUNNER_TEMP/src.zip" HEAD
+          aws s3 cp --only-show-errors "$RUNNER_TEMP/src.zip" "s3://$BUCKET/src/$FOLDER/$TAG.zip"
+          aws ssm send-command --document-name asva-deploy --instance-ids "$INSTANCE" \
+            --parameters "service=$SERVICE,tag=$TAG,run=$RUN" \
+            --comment "deploy $SERVICE $TAG" --query Command.CommandId --output text
+          echo "Waiting for the server to report the result"
+          for _ in $(seq 1 270); do
+            sleep 10
+            aws s3 cp --only-show-errors "s3://$BUCKET/status/$FOLDER/$RUN.json" status.json 2>/dev/null || continue
+            STATUS=$(jq -r .status status.json)
+            [ "$STATUS" = running ] && continue
+            jq . status.json
+            if [ "$STATUS" = succeeded ]; then exit 0; else exit 1; fi
+          done
+          echo "No result from the server after 45 minutes"
+          exit 1
